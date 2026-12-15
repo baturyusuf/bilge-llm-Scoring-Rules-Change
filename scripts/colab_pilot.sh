@@ -67,5 +67,6 @@ for model in "${MODELS[@]}"; do
     echo "[colab_pilot] scoring $model"
     remote 0 "cd /content/repo && python -m scoring_rules.run --config $CONFIG --model $model $LIMIT_ARG"
     fetch  # after every model, so a lost VM costs at most one model
+    remote 300 'rm -rf /root/.cache/huggingface/hub/models--*; df -h /root | tail -1'  # free disk for the next model
     colab usage | head -2 || true
 done
