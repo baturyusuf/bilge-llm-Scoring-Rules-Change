@@ -68,10 +68,16 @@ class LogLikScorer:
     ) -> "LogLikScorer":
         """``max_memory`` (e.g. {0: "4GiB", "cpu": "26GiB"}) keeps the layers that do not fit on
         the GPU in CPU memory; they are moved to the GPU for each forward pass, in the same dtype."""
+        import os
+
+        # transformers >= 5 swaps layers for Hub kernels (e.g. Liger) by default. Every model must run
+        # its reference implementation, identically on every machine, so kernels are switched off.
+        os.environ["USE_HUB_KERNELS"] = "NO"
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(hf_id, revision=revision)
-        kwargs = {"revision": revision, "dtype": getattr(torch, dtype), "device_map": device_map}
+        kwargs = {"revision": revision, "dtype": getattr(torch, dtype), "device_map": device_map,
+                  "use_kernels": False}
         if attn_implementation:
             kwargs["attn_implementation"] = attn_implementation
         if max_memory:

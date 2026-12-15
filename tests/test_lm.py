@@ -35,6 +35,10 @@ def _reference(scorer, context, cont):
     return sum(float(logprobs[p, t]) for p, t in zip(positions, cont_ids))
 
 
+def test_hub_kernels_are_off(scorer):
+    assert not getattr(scorer.model, "use_kernels", False)
+
+
 def test_batched_scores_match_single_sequence(scorer):
     batched = scorer.score(CONTEXT, OPTIONS)
     for opt, s in zip(OPTIONS, batched):

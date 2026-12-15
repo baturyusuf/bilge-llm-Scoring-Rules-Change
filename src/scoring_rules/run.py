@@ -111,6 +111,7 @@ def environment(scorer, entry: dict, cfg: dict, root: Path) -> dict:
         "revision_loaded": resolved_revision(entry["hf_id"], entry.get("revision")),
         "dtype": cfg["run"]["dtype"],
         "attn_implementation": entry.get("attn_implementation"),
+        "hub_kernels": bool(getattr(scorer.model, "use_kernels", False)),
         "template": TEMPLATE_VERSION,
         "datasets": D.DATASET_SOURCES,
         "harness_commit": commit,
