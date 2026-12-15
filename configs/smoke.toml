@@ -1,0 +1,42 @@
+# End-to-end smoke test with tiny random models on CPU. The numbers are meaningless;
+# the run only checks that data loading, scoring, analysis and reporting work.
+#   python -m scoring_rules.run --config configs/smoke.toml --model tiny-llama --limit 12
+#   python -m scoring_rules.run --config configs/smoke.toml --model tiny-gemma2 --limit 12
+#   python -m scoring_rules.analyze --config configs/smoke.toml --raw-dir results/smoke/smoke
+
+[run]
+name = "smoke"
+seed = 20261215
+dtype = "float32"
+output_dir = "results/smoke"
+template = "native-v1"
+bootstrap_replicates = 500
+split_file = "splits/belebele_passage_split.json"
+
+[[models]]
+key = "tiny-llama"
+hf_id = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+revision = "9fb191250dd56d0ba7ec9785a025ed29c03d5998"
+
+[[models]]
+key = "tiny-gemma2"
+hf_id = "hf-internal-testing/tiny-random-Gemma2ForCausalLM"
+revision = "de7c11b6c25d26ddd1bf4324fcf479b61d18e440"
+attn_implementation = "eager"
+
+[[tasks]]
+dataset = "belebele"
+langs = ["tr", "en"]
+subset = "pilot"
+formulations = ["cf", "mcf"]
+role = "decision"
+
+[[tasks]]
+dataset = "arc_c"
+langs = ["tr", "en"]
+subset = "all"
+formulations = ["cf", "mcf"]
+role = "harness_check"
+
+[official.arc_c_tr]
+"tiny-llama" = 25.0

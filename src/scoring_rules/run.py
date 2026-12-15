@@ -1,0 +1,156 @@
+"""Score every configured task with one model and store per-option log-likelihoods.
+
+    python -m scoring_rules.run --config configs/pilot.toml --model bilge-9b
+
+Output: ``<output_dir>/raw/<model>__<dataset>__<lang>.parquet`` (one row per option and
+formulation) and ``<output_dir>/raw/<model>__meta.json``. Finished files are skipped, so an
+interrupted run can be restarted with the same command.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import platform
+import subprocess
+import time
+import tomllib
+from datetime import datetime, timezone
+from pathlib import Path
+
+import pandas as pd
+
+from . import data as D
+from .prompts import TEMPLATE_VERSION, continuation, requests_for, unconditional_context
+from .rules import text_lengths
+
+
+def load_config(path: Path) -> dict:
+    with open(path, "rb") as fh:
+        return tomllib.load(fh)
+
+
+def model_entry(cfg: dict, key: str) -> dict:
+    for m in cfg["models"]:
+        if m["key"] == key:
+            return m
+    raise SystemExit(f"model {key!r} is not in the config; choose from {[m['key'] for m in cfg['models']]}")
+
+
+def task_items(cfg: dict, task: dict, lang: str, root: Path) -> list[D.MCItem]:
+    items = D.LOADERS[task["dataset"]](lang)
+    split = None
+    if task.get("subset", "all") != "all":
+        split = D.load_split(root / cfg["run"]["split_file"])
+    return D.select_subset(items, task.get("subset", "all"), split)
+
+
+def score_items(scorer, items: list[D.MCItem], formulations: list[str], base: dict, log_every: int = 50) -> list[dict]:
+    rows: list[dict] = []
+    t0 = time.time()
+    for n, item in enumerate(items, 1):
+        common = {**base, "item_id": item.item_id, "cluster_id": item.cluster_id, "gold": item.gold,
+                  "n_options": len(item.options)}
+        for form in formulations:
+            context, conts, texts = requests_for(item, form)
+            for idx, (cont, text, s) in enumerate(zip(conts, texts, scorer.score(context, conts))):
+                rows.append({**common, "formulation": form, "option_idx": idx, "option_text": text,
+                             "continuation": cont, **text_lengths(text), **_scored(s)})
+        if n % log_every == 0 or n == len(items):
+            print(f"  {n}/{len(items)} items  {time.time() - t0:.0f}s", flush=True)
+    if "cf" in formulations:
+        rows += _unconditional(scorer, items, base)
+    return rows
+
+
+def _unconditional(scorer, items: list[D.MCItem], base: dict) -> list[dict]:
+    """log p(option | answer label) for PMI, scored once per distinct option text."""
+    lang = base["lang"]
+    texts = sorted({opt for it in items for opt in it.options})
+    scored = dict(zip(texts, scorer.score(unconditional_context(lang), [continuation(t) for t in texts])))
+    rows = []
+    for item in items:
+        for idx, text in enumerate(item.options):
+            rows.append({**base, "item_id": item.item_id, "cluster_id": item.cluster_id, "gold": item.gold,
+                         "n_options": len(item.options), "formulation": "uncond", "option_idx": idx, "option_text": text,
+                         "continuation": continuation(text), **text_lengths(text), **_scored(scored[text])})
+    return rows
+
+
+def _scored(s) -> dict:
+    return {"sum_logprob": s.sum_logprob, "token_logprobs": s.token_logprobs, "n_tokens": s.n_tokens,
+            "is_greedy": s.is_greedy, "context_tokens": s.context_tokens, "boundary_mismatch": s.boundary_mismatch}
+
+
+def environment(scorer, entry: dict, cfg: dict, root: Path) -> dict:
+    import torch
+    import transformers
+
+    try:
+        commit = subprocess.run(["git", "rev-parse", "HEAD"], cwd=root, capture_output=True, text=True).stdout.strip()
+    except OSError:
+        commit = ""
+    return {
+        "model_key": entry["key"],
+        "hf_id": entry["hf_id"],
+        "revision_requested": entry.get("revision"),
+        "revision_loaded": getattr(scorer.model.config, "_commit_hash", None),
+        "dtype": cfg["run"]["dtype"],
+        "attn_implementation": entry.get("attn_implementation"),
+        "template": TEMPLATE_VERSION,
+        "datasets": D.DATASET_SOURCES,
+        "harness_commit": commit,
+        "torch": torch.__version__,
+        "transformers": transformers.__version__,
+        "cuda_device": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "python": platform.python_version(),
+        "started_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", type=Path, required=True)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--limit", type=int, default=None, help="score only the first N items per task (smoke test)")
+    ap.add_argument("--max-batch", type=int, default=16)
+    args = ap.parse_args()
+
+    root = args.config.resolve().parent.parent
+    cfg = load_config(args.config)
+    entry = model_entry(cfg, args.model)
+    out_dir = root / cfg["run"]["output_dir"] / "raw"
+    if args.limit:
+        out_dir = out_dir.parent / "smoke"
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    from .lm import LogLikScorer
+
+    print(f"loading {entry['hf_id']} @ {entry.get('revision')}", flush=True)
+    scorer = LogLikScorer.from_pretrained(entry["hf_id"], revision=entry.get("revision"), dtype=cfg["run"]["dtype"],
+                                          attn_implementation=entry.get("attn_implementation"), max_batch=args.max_batch)
+    meta = environment(scorer, entry, cfg, root)
+    if entry.get("revision") and meta["revision_loaded"] and meta["revision_loaded"] != entry["revision"]:
+        raise SystemExit(f"loaded revision {meta['revision_loaded']} differs from the pinned {entry['revision']}")
+
+    for task in cfg["tasks"]:
+        for lang in task["langs"]:
+            path = out_dir / f"{entry['key']}__{task['dataset']}__{lang}.parquet"
+            if path.exists():
+                print(f"skip {path.name} (exists)")
+                continue
+            items = task_items(cfg, task, lang, root)
+            if args.limit:
+                items = items[: args.limit]
+            print(f"{entry['key']} {task['dataset']} {lang}: {len(items)} items", flush=True)
+            base = {"model": entry["key"], "dataset": task["dataset"], "lang": lang, "template": TEMPLATE_VERSION}
+            rows = score_items(scorer, items, task["formulations"], base)
+            pd.DataFrame(rows).to_parquet(path, index=False)
+            print(f"wrote {path}", flush=True)
+
+    meta["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    (out_dir / f"{entry['key']}__meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

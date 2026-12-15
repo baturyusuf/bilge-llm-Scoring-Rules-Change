@@ -1,0 +1,51 @@
+# Pilot run. See docs/pilot_protocol.md for the hypotheses and decision rules.
+# Every model and dataset is pinned to an exact Hub revision.
+
+[run]
+name = "pilot"
+seed = 20261215
+dtype = "bfloat16"
+output_dir = "results/pilot"
+template = "native-v1"
+bootstrap_replicates = 5000
+split_file = "splits/belebele_passage_split.json"
+
+[[models]]
+key = "bilge-9b"
+hf_id = "BILGEM-AI/Bilge-9B-base"
+revision = "80a1afcddd45b33cebad7924d3233316d33dde88"
+
+[[models]]
+key = "gemma2-9b"
+hf_id = "google/gemma-2-9b"
+revision = "33c193028431c2fde6c6e51f29e6f17b60cbfac6"
+# Gemma 2 uses attention-logit soft-capping, which SDPA does not implement.
+attn_implementation = "eager"
+
+[[models]]
+key = "qwen3-8b"
+hf_id = "Qwen/Qwen3-8B-Base"
+revision = "49e3418fbbbca6ecbdf9608b4d22e5a407081db4"
+
+# Primary pilot data: paired Turkish/English items, pilot third of the passages only.
+[[tasks]]
+dataset = "belebele"
+langs = ["tr", "en"]
+subset = "pilot"
+formulations = ["cf", "mcf"]
+role = "decision"
+
+# Harness check against the developer-reported ARC-Challenge-TR numbers.
+# Developer-released and machine-translated: reported separately, never used for decisions.
+[[tasks]]
+dataset = "arc_c"
+langs = ["tr", "en"]
+subset = "all"
+formulations = ["cf", "mcf"]
+role = "harness_check"
+
+# Accuracies on the model card of Bilge-9B-base (developer-reported, settings undisclosed).
+[official.arc_c_tr]
+"bilge-9b" = 54.35
+"gemma2-9b" = 57.00
+"qwen3-8b" = 52.90
