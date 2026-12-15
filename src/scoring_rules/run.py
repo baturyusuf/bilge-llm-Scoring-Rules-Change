@@ -45,29 +45,35 @@ def task_items(cfg: dict, task: dict, lang: str, root: Path) -> list[D.MCItem]:
     return D.select_subset(items, task.get("subset", "all"), split)
 
 
-def score_items(scorer, items: list[D.MCItem], formulations: list[str], base: dict, log_every: int = 50) -> list[dict]:
+def score_items(scorer, items: list[D.MCItem], formulations: list[str], base: dict, chunk: int = 32,
+                token_budget: int = 6000, max_seqs: int = 64) -> list[dict]:
+    """Score ``chunk`` items per call; their sequences are packed into token-budgeted batches."""
     rows: list[dict] = []
     t0 = time.time()
-    for n, item in enumerate(items, 1):
-        common = {**base, "item_id": item.item_id, "cluster_id": item.cluster_id, "gold": item.gold,
-                  "n_options": len(item.options)}
-        for form in formulations:
-            context, conts, texts = requests_for(item, form)
-            for idx, (cont, text, s) in enumerate(zip(conts, texts, scorer.score(context, conts))):
+    for start in range(0, len(items), chunk):
+        part = items[start : start + chunk]
+        requests = [(item, form, *requests_for(item, form)) for item in part for form in formulations]
+        groups = [(context, conts) for _, _, context, conts, _ in requests]
+        scored = scorer.score_many(groups, token_budget=token_budget, max_seqs=max_seqs)
+        for (item, form, _, conts, texts), group in zip(requests, scored):
+            common = {**base, "item_id": item.item_id, "cluster_id": item.cluster_id, "gold": item.gold,
+                      "n_options": len(item.options)}
+            for idx, (cont, text, s) in enumerate(zip(conts, texts, group)):
                 rows.append({**common, "formulation": form, "option_idx": idx, "option_text": text,
                              "continuation": cont, **text_lengths(text), **_scored(s)})
-        if n % log_every == 0 or n == len(items):
-            print(f"  {n}/{len(items)} items  {time.time() - t0:.0f}s", flush=True)
+        print(f"  {min(start + chunk, len(items))}/{len(items)} items  {time.time() - t0:.0f}s", flush=True)
     if "cf" in formulations:
-        rows += _unconditional(scorer, items, base)
+        rows += _unconditional(scorer, items, base, token_budget, max_seqs)
     return rows
 
 
-def _unconditional(scorer, items: list[D.MCItem], base: dict) -> list[dict]:
+def _unconditional(scorer, items: list[D.MCItem], base: dict, token_budget: int = 6000,
+                   max_seqs: int = 64) -> list[dict]:
     """log p(option | answer label) for PMI, scored once per distinct option text."""
     lang = base["lang"]
     texts = sorted({opt for it in items for opt in it.options})
-    scored = dict(zip(texts, scorer.score(unconditional_context(lang), [continuation(t) for t in texts])))
+    group = (unconditional_context(lang), [continuation(t) for t in texts])
+    scored = dict(zip(texts, scorer.score_many([group], token_budget=token_budget, max_seqs=max_seqs)[0]))
     rows = []
     for item in items:
         for idx, text in enumerate(item.options):
@@ -122,6 +128,11 @@ def main() -> None:
     ap.add_argument("--model", required=True)
     ap.add_argument("--limit", type=int, default=None, help="score only the first N items per task (smoke test)")
     ap.add_argument("--max-batch", type=int, default=16)
+    ap.add_argument("--token-budget", type=int, default=6000, help="max padded tokens per forward pass")
+    ap.add_argument("--max-seqs", type=int, default=64, help="max sequences per forward pass")
+    ap.add_argument("--gpu-mem-gib", type=float, default=None,
+                    help="GPU memory for weights; the remaining layers stay in CPU memory (offloading)")
+    ap.add_argument("--cpu-mem-gib", type=float, default=26.0)
     args = ap.parse_args()
 
     root = args.config.resolve().parent.parent
@@ -135,9 +146,14 @@ def main() -> None:
     from .lm import LogLikScorer
 
     print(f"loading {entry['hf_id']} @ {entry.get('revision')}", flush=True)
+    max_memory = {0: f"{args.gpu_mem_gib}GiB", "cpu": f"{args.cpu_mem_gib}GiB"} if args.gpu_mem_gib else None
     scorer = LogLikScorer.from_pretrained(entry["hf_id"], revision=entry.get("revision"), dtype=cfg["run"]["dtype"],
-                                          attn_implementation=entry.get("attn_implementation"), max_batch=args.max_batch)
+                                          attn_implementation=entry.get("attn_implementation"),
+                                          max_batch=args.max_batch, max_memory=max_memory)
     meta = environment(scorer, entry, cfg, root)
+    meta["batching"] = {"mode": "left-padded multi-item", "token_budget": args.token_budget,
+                        "max_seqs": args.max_seqs, "max_memory": max_memory,
+                        "device_map": sorted(set(map(str, getattr(scorer.model, "hf_device_map", {}).values())))}
     if entry.get("revision") and meta["revision_loaded"] and meta["revision_loaded"] != entry["revision"]:
         raise SystemExit(f"loaded revision {meta['revision_loaded']} differs from the pinned {entry['revision']}")
 
@@ -152,7 +168,8 @@ def main() -> None:
                 items = items[: args.limit]
             print(f"{entry['key']} {task['dataset']} {lang}: {len(items)} items", flush=True)
             base = {"model": entry["key"], "dataset": task["dataset"], "lang": lang, "template": TEMPLATE_VERSION}
-            rows = score_items(scorer, items, task["formulations"], base)
+            rows = score_items(scorer, items, task["formulations"], base,
+                               token_budget=args.token_budget, max_seqs=args.max_seqs)
             pd.DataFrame(rows).to_parquet(path, index=False)
             print(f"wrote {path}", flush=True)
 

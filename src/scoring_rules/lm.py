@@ -32,7 +32,7 @@ class LogLikScorer:
         self.model = model.eval()
         self.tokenizer = tokenizer
         self.max_batch = max_batch
-        self.device = next(model.parameters()).device
+        self.device = self._input_device(model)
         # Padded positions are masked and never read; the id only has to be a valid embedding row.
         pad = tokenizer.pad_token_id
         if pad is None or pad < 0:
@@ -44,6 +44,17 @@ class LogLikScorer:
         self._keep_supported: bool | None = None
         self.max_length = getattr(model.config, "max_position_embeddings", None)
 
+    @staticmethod
+    def _input_device(model) -> torch.device:
+        """Device of the first layers; with CPU offloading this is the GPU that runs them."""
+        device_map = getattr(model, "hf_device_map", None)
+        if device_map:
+            for dev in device_map.values():
+                if dev not in ("cpu", "disk"):
+                    return torch.device(f"cuda:{dev}" if isinstance(dev, int) else dev)
+            return torch.device("cpu")
+        return next(model.parameters()).device
+
     @classmethod
     def from_pretrained(
         cls,
@@ -53,13 +64,19 @@ class LogLikScorer:
         attn_implementation: str | None = None,
         device_map: str | None = "auto",
         max_batch: int = 16,
+        max_memory: dict | None = None,
     ) -> "LogLikScorer":
+        """``max_memory`` (e.g. {0: "4GiB", "cpu": "26GiB"}) keeps the layers that do not fit on
+        the GPU in CPU memory; they are moved to the GPU for each forward pass, in the same dtype."""
         from transformers import AutoModelForCausalLM, AutoTokenizer
 
         tokenizer = AutoTokenizer.from_pretrained(hf_id, revision=revision)
         kwargs = {"revision": revision, "dtype": getattr(torch, dtype), "device_map": device_map}
         if attn_implementation:
             kwargs["attn_implementation"] = attn_implementation
+        if max_memory:
+            kwargs["device_map"] = "auto"
+            kwargs["max_memory"] = max_memory
         model = AutoModelForCausalLM.from_pretrained(hf_id, **kwargs)
         return cls(model, tokenizer, max_batch=max_batch)
 
@@ -94,6 +111,82 @@ class LogLikScorer:
         for i in range(0, len(encoded), self.max_batch):
             out.extend(self._forward(encoded[i : i + self.max_batch]))
         return out
+
+    def score_many(
+        self, groups: Sequence[tuple[str, Sequence[str]]], token_budget: int = 6000, max_seqs: int = 64
+    ) -> list[list[Scored]]:
+        """Score many (context, continuations) groups, packing sequences of different contexts into
+        left-padded batches of at most ``token_budget`` padded tokens and ``max_seqs`` sequences.
+
+        Left padding puts every continuation at the end of its row, so only the last
+        ``max(continuation length)`` positions need logits; explicit position ids keep each row's
+        positions identical to an unpadded forward pass.
+        """
+        flat = []
+        for g, (context, continuations) in enumerate(groups):
+            for c, cont in enumerate(continuations):
+                ctx, cont_ids, mismatch = self.encode_pair(context, cont)
+                flat.append((g, c, ctx, cont_ids, mismatch))
+        results: list[list[Scored | None]] = [[None] * len(conts) for _, conts in groups]
+        batch: list = []
+        rows: set = set()
+        longest = 0
+        for rec in flat:
+            key = tuple((rec[2] + rec[3])[:-1])
+            if key not in rows:  # identical inputs (e.g. single-token letter answers) share one row
+                n = len(key)
+                if batch and (max(longest, n) * (len(rows) + 1) > token_budget or len(rows) >= max_seqs):
+                    self._forward_left(batch, results)
+                    batch, rows, longest = [], set(), 0
+                rows.add(key)
+                longest = max(longest, n)
+            batch.append(rec)
+        if batch:
+            self._forward_left(batch, results)
+        return results  # type: ignore[return-value]
+
+    @torch.inference_mode()
+    def _forward_left(self, batch: list, results: list) -> None:
+        row_of: dict[tuple, int] = {}
+        inputs: list[list[int]] = []
+        for _, _, ctx, cont, _ in batch:
+            key = tuple((ctx + cont)[:-1])
+            if key not in row_of:
+                row_of[key] = len(inputs)
+                inputs.append(list(key))
+        length = max(len(x) for x in inputs)
+        if self.max_length and length > self.max_length:
+            raise ValueError(f"sequence of {length} tokens exceeds the model limit {self.max_length}")
+        rows = len(inputs)
+        input_ids = torch.full((rows, length), self.pad_id, dtype=torch.long)
+        attention = torch.zeros((rows, length), dtype=torch.long)
+        for i, ids in enumerate(inputs):
+            input_ids[i, length - len(ids):] = torch.tensor(ids, dtype=torch.long)
+            attention[i, length - len(ids):] = 1
+        positions = (attention.cumsum(dim=-1) - 1).clamp(min=0)
+        tail = max(len(cont) for _, _, _, cont, _ in batch)
+        input_ids, attention, positions = (t.to(self.device) for t in (input_ids, attention, positions))
+        try:
+            logits = self.model(input_ids=input_ids, attention_mask=attention, position_ids=positions,
+                                logits_to_keep=tail, use_cache=False).logits
+        except TypeError:
+            logits = self.model(input_ids=input_ids, attention_mask=attention, position_ids=positions,
+                                use_cache=False).logits
+        logits = logits[:, -tail:].float()
+        logprobs = torch.log_softmax(logits, dim=-1)
+        for g, c, ctx, cont, mismatch in batch:
+            i = row_of[tuple((ctx + cont)[:-1])]
+            pos = torch.arange(tail - len(cont), tail, device=logits.device)
+            target = torch.tensor(cont, dtype=torch.long, device=logits.device)
+            values = logprobs[i, pos, target].double().cpu().tolist()
+            results[g][c] = Scored(
+                sum_logprob=float(sum(values)),
+                token_logprobs=values,
+                n_tokens=len(cont),
+                is_greedy=bool((logits[i, pos].argmax(dim=-1) == target).all()),
+                context_tokens=len(ctx),
+                boundary_mismatch=mismatch,
+            )
 
     def _logits(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
         if self._keep_supported is not False:
