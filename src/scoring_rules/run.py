@@ -82,6 +82,14 @@ def _scored(s) -> dict:
             "is_greedy": s.is_greedy, "context_tokens": s.context_tokens, "boundary_mismatch": s.boundary_mismatch}
 
 
+def resolved_revision(hf_id: str, revision: str | None) -> str | None:
+    """Commit sha of the Hub snapshot the model files were loaded from."""
+    from huggingface_hub import hf_hub_download
+
+    path = Path(hf_hub_download(hf_id, "config.json", revision=revision))
+    return path.parent.name if path.parent.parent.name == "snapshots" else None
+
+
 def environment(scorer, entry: dict, cfg: dict, root: Path) -> dict:
     import torch
     import transformers
@@ -94,7 +102,7 @@ def environment(scorer, entry: dict, cfg: dict, root: Path) -> dict:
         "model_key": entry["key"],
         "hf_id": entry["hf_id"],
         "revision_requested": entry.get("revision"),
-        "revision_loaded": getattr(scorer.model.config, "_commit_hash", None),
+        "revision_loaded": resolved_revision(entry["hf_id"], entry.get("revision")),
         "dtype": cfg["run"]["dtype"],
         "attn_implementation": entry.get("attn_implementation"),
         "template": TEMPLATE_VERSION,
