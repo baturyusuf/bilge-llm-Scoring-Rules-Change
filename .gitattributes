@@ -1,2 +1,4 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+# Shell scripts run in Linux (WSL, Colab): keep LF in the working copy too
+*.sh text eol=lf
