@@ -116,8 +116,12 @@ def _unconditional(scorer, items: list[D.MCItem], base: dict, token_budget: int 
 
 
 def _scored(s) -> dict:
-    return {"sum_logprob": s.sum_logprob, "token_logprobs": s.token_logprobs, "n_tokens": s.n_tokens,
-            "is_greedy": s.is_greedy, "context_tokens": s.context_tokens, "boundary_mismatch": s.boundary_mismatch}
+    out = {"sum_logprob": s.sum_logprob, "token_logprobs": s.token_logprobs, "n_tokens": s.n_tokens,
+           "is_greedy": s.is_greedy, "context_tokens": s.context_tokens, "boundary_mismatch": s.boundary_mismatch}
+    if s.sum_logprob_fp32 is not None:
+        out.update(sum_logprob_fp32=s.sum_logprob_fp32, token_logprobs_fp32=s.token_logprobs_fp32,
+                   is_greedy_fp32=s.is_greedy_fp32)
+    return out
 
 
 def resolved_revision(hf_id: str, revision: str | None) -> str | None:
@@ -183,7 +187,8 @@ def main() -> None:
     max_memory = {0: f"{args.gpu_mem_gib}GiB", "cpu": f"{args.cpu_mem_gib}GiB"} if args.gpu_mem_gib else None
     scorer = LogLikScorer.from_pretrained(entry["hf_id"], revision=entry.get("revision"), dtype=cfg["run"]["dtype"],
                                           attn_implementation=entry.get("attn_implementation"),
-                                          max_batch=args.max_batch, max_memory=max_memory)
+                                          max_batch=args.max_batch, max_memory=max_memory,
+                                          fp32_logits=cfg["run"].get("fp32_logits", False))
     meta = environment(scorer, entry, cfg, root)
     meta["batching"] = {"mode": "left-padded multi-item", "token_budget": args.token_budget,
                         "max_seqs": args.max_seqs, "max_memory": max_memory,
@@ -215,6 +220,9 @@ def main() -> None:
             pd.DataFrame(rows).to_parquet(path, index=False)
             print(f"wrote {path}", flush=True)
 
+    meta["fp32_logits"] = scorer.fp32_logits
+    if scorer.fp32_logits:
+        meta["fp32_check"] = scorer.fp32_check
     meta["finished_utc"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     (out_dir / f"{entry['key']}__meta.json").write_text(json.dumps(meta, indent=1), encoding="utf-8")
 

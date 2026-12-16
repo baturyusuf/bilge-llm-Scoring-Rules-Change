@@ -7,6 +7,11 @@ scored in a single right-padded batch, so every option is scored at the same pos
 
 Per-token log-probabilities are kept, so every scoring rule can be computed afterwards without
 another forward pass.
+
+With ``fp32_logits=True`` the output layer is applied a second time in float32 to the same final
+hidden states, and log-probabilities from both are kept. In bfloat16 a logit near 150 can only take
+values 1.0 apart, so options whose log-likelihoods differ by less than that tie; the float32 path
+removes this rounding without changing the forward pass.
 """
 
 from __future__ import annotations
@@ -25,10 +30,13 @@ class Scored:
     is_greedy: bool
     context_tokens: int
     boundary_mismatch: bool
+    sum_logprob_fp32: float | None = None
+    token_logprobs_fp32: list[float] | None = None
+    is_greedy_fp32: bool | None = None
 
 
 class LogLikScorer:
-    def __init__(self, model, tokenizer, max_batch: int = 16):
+    def __init__(self, model, tokenizer, max_batch: int = 16, fp32_logits: bool = False):
         self.model = model.eval()
         self.tokenizer = tokenizer
         self.max_batch = max_batch
@@ -43,6 +51,17 @@ class LogLikScorer:
         self._strip_eos = bool(probe) and eos is not None and probe[-1] == eos and eos != tokenizer.bos_token_id
         self._keep_supported: bool | None = None
         self.max_length = getattr(model.config, "max_position_embeddings", None)
+        self.fp32_logits = fp32_logits
+        self.fp32_check = {"rows_checked": 0, "max_abs_logit_diff": 0.0, "max_abs_logit": 0.0}
+        self._h = None
+        self._w32 = None
+        if fp32_logits:
+            head = model.get_output_embeddings()
+            if head is None or head.weight.device.type == "meta":
+                raise ValueError("fp32_logits needs an output layer with its weights in memory (no offloading)")
+            text_cfg = model.config.get_text_config() if hasattr(model.config, "get_text_config") else model.config
+            self._softcap = getattr(text_cfg, "final_logit_softcapping", None)
+            head.register_forward_hook(self._grab_hidden)
 
     @staticmethod
     def _input_device(model) -> torch.device:
@@ -65,6 +84,7 @@ class LogLikScorer:
         device_map: str | None = "auto",
         max_batch: int = 16,
         max_memory: dict | None = None,
+        fp32_logits: bool = False,
     ) -> "LogLikScorer":
         """``max_memory`` (e.g. {0: "4GiB", "cpu": "26GiB"}) keeps the layers that do not fit on
         the GPU in CPU memory; they are moved to the GPU for each forward pass, in the same dtype."""
@@ -84,7 +104,37 @@ class LogLikScorer:
             kwargs["device_map"] = "auto"
             kwargs["max_memory"] = max_memory
         model = AutoModelForCausalLM.from_pretrained(hf_id, **kwargs)
-        return cls(model, tokenizer, max_batch=max_batch)
+        return cls(model, tokenizer, max_batch=max_batch, fp32_logits=fp32_logits)
+
+    # ------------------------------------------------------------ float32 output layer
+
+    def _grab_hidden(self, module, inputs, output) -> None:
+        self._h = inputs[0]
+
+    def _logits32(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Output layer (and Gemma-2 soft-capping) in float32 on final hidden states."""
+        head = self.model.get_output_embeddings()
+        if self._w32 is None:
+            self._w32 = head.weight.detach().float()
+            self._b32 = None if getattr(head, "bias", None) is None else head.bias.detach().float()
+        y = torch.nn.functional.linear(hidden.to(self._w32.device).float(), self._w32, self._b32)
+        if self._softcap:
+            y = torch.tanh(y / self._softcap) * self._softcap
+        return y
+
+    def _fp32_values(self, hidden: torch.Tensor, model_logits: torch.Tensor, target: torch.Tensor):
+        """Float32 log-probabilities of ``target`` and, for the first rows, a check that the float32
+        layer reproduces the model's own logits up to bfloat16 rounding."""
+        r32 = self._logits32(hidden)
+        t = target.to(r32.device)
+        values = torch.log_softmax(r32, dim=-1)[torch.arange(len(t), device=r32.device), t]
+        if self.fp32_check["rows_checked"] < 256:
+            ref = model_logits.to(r32.device).float()
+            c = self.fp32_check
+            c["rows_checked"] += 1
+            c["max_abs_logit_diff"] = max(c["max_abs_logit_diff"], float((r32 - ref).abs().max()))
+            c["max_abs_logit"] = max(c["max_abs_logit"], float(ref.abs().max()))
+        return values.double().cpu().tolist(), bool((r32.argmax(dim=-1) == t).all())
 
     # ------------------------------------------------------------ tokenisation
 
@@ -178,6 +228,7 @@ class LogLikScorer:
         except TypeError:
             logits = self.model(input_ids=input_ids, attention_mask=attention, position_ids=positions,
                                 use_cache=False).logits
+        hidden = self._h[:, -tail:] if self.fp32_logits else None
         logits = logits[:, -tail:]
         # Float32 log-softmax one row at a time: with a 256k vocabulary a whole-batch float copy
         # would not fit next to an offloaded model on an 8 GB GPU. The values are the same.
@@ -188,6 +239,10 @@ class LogLikScorer:
             row = logits[i, pos].float()
             values = torch.log_softmax(row, dim=-1)[torch.arange(len(cont), device=row.device), target]
             values = values.double().cpu().tolist()
+            extra = {}
+            if hidden is not None:
+                v32, greedy32 = self._fp32_values(hidden[i, pos], logits[i, pos], target)
+                extra = {"sum_logprob_fp32": float(sum(v32)), "token_logprobs_fp32": v32, "is_greedy_fp32": greedy32}
             results[g][c] = Scored(
                 sum_logprob=float(sum(values)),
                 token_logprobs=values,
@@ -195,7 +250,9 @@ class LogLikScorer:
                 is_greedy=bool((row.argmax(dim=-1) == target).all()),
                 context_tokens=len(ctx),
                 boundary_mismatch=mismatch,
+                **extra,
             )
+        self._h = None
 
     def _logits(self, input_ids: torch.Tensor, attention_mask: torch.Tensor, keep: torch.Tensor) -> torch.Tensor:
         if self._keep_supported is not False:
@@ -210,8 +267,12 @@ class LogLikScorer:
                     self._keep_supported = True
                     return logits
                 self._keep_supported = False
+                if self._h is not None:
+                    self._h = self._h[:, keep]
                 return logits[:, keep]
         logits = self.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits
+        if self._h is not None:
+            self._h = self._h[:, keep]
         return logits[:, keep]
 
     @torch.inference_mode()
@@ -228,7 +289,9 @@ class LogLikScorer:
             attention[i, : len(ids)] = 1
         start = min(len(ctx) for ctx, _, _ in encoded) - 1
         keep = torch.arange(start, length, device=self.device)
-        logits = self._logits(input_ids.to(self.device), attention.to(self.device), keep).float()
+        raw = self._logits(input_ids.to(self.device), attention.to(self.device), keep)
+        hidden, self._h = (self._h if self.fp32_logits else None), None
+        logits = raw.float()
         logprobs = torch.log_softmax(logits, dim=-1)
 
         results = []
@@ -238,6 +301,10 @@ class LogLikScorer:
             token_lp = logprobs[i, pos, target]
             greedy = bool((logits[i, pos].argmax(dim=-1) == target).all())
             values = token_lp.double().cpu().tolist()
+            extra = {}
+            if hidden is not None:
+                v32, greedy32 = self._fp32_values(hidden[i, pos], raw[i, pos], target)
+                extra = {"sum_logprob_fp32": float(sum(v32)), "token_logprobs_fp32": v32, "is_greedy_fp32": greedy32}
             results.append(
                 Scored(
                     sum_logprob=float(sum(values)),
@@ -246,6 +313,7 @@ class LogLikScorer:
                     is_greedy=greedy,
                     context_tokens=len(ctx),
                     boundary_mismatch=mismatch,
+                    **extra,
                 )
             )
         return results

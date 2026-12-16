@@ -98,3 +98,39 @@ def test_score_many_agrees_with_score(scorer):
 
 def test_trailing_space_moves_into_the_continuation(scorer):
     assert scorer.encode_pair("Cevap: ", "Evet")[:2] == scorer.encode_pair("Cevap:", " Evet")[:2]
+
+
+@pytest.mark.parametrize("name", sorted(TINY))
+def test_fp32_output_layer_reproduces_a_float32_model(name):
+    """On a float32 model the float32 output layer must give exactly the model's own scores, so the
+    hook reads the right hidden states and soft-capping (Gemma-2) is applied."""
+    hf_id, rev, attn = TINY[name]
+    s = LogLikScorer.from_pretrained(hf_id, revision=rev, dtype="float32", attn_implementation=attn,
+                                     device_map=None, max_batch=8, fp32_logits=True)
+    groups = [(CONTEXT, OPTIONS), ("Soru: Hangisi bir renktir?\nCevap:", [" Mavi", " Masa", " Koşmak"])]
+    for group in s.score_many(groups, token_budget=64, max_seqs=3):
+        for r in group:
+            assert r.sum_logprob_fp32 == pytest.approx(r.sum_logprob, abs=1e-4)
+            assert r.token_logprobs_fp32 == pytest.approx(r.token_logprobs, abs=1e-4)
+    for r in s.score(CONTEXT, OPTIONS):
+        assert r.sum_logprob_fp32 == pytest.approx(r.sum_logprob, abs=1e-4)
+    assert s.fp32_check["rows_checked"] > 0
+    assert s.fp32_check["max_abs_logit_diff"] < 1e-4
+
+
+def test_fp32_output_layer_on_a_bfloat16_model():
+    """In bfloat16 the float32 layer matches the model's logits up to bfloat16 rounding."""
+    hf_id, rev, attn = TINY["llama"]
+    s = LogLikScorer.from_pretrained(hf_id, revision=rev, dtype="bfloat16", attn_implementation=attn,
+                                     device_map=None, max_batch=8, fp32_logits=True)
+    (group,) = s.score_many([(CONTEXT, OPTIONS)])
+    for r in group:
+        assert r.sum_logprob_fp32 == pytest.approx(r.sum_logprob, abs=0.05 * r.n_tokens)
+    c = s.fp32_check
+    step = 2.0 ** (int(torch.tensor(max(c["max_abs_logit"], 1e-6)).log2().floor()) - 7)
+    assert c["max_abs_logit_diff"] <= step
+
+
+def test_scores_without_fp32_have_no_fp32_fields(scorer):
+    (group,) = scorer.score_many([(CONTEXT, OPTIONS)])
+    assert all(r.sum_logprob_fp32 is None for r in group)

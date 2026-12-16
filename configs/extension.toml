@@ -5,12 +5,14 @@
 name = "extension"
 seed = 20261216
 dtype = "bfloat16"
+# Also keep log-probabilities from the output layer applied in float32 (docs/extension_protocol.md §5).
+fp32_logits = true
 output_dir = "results/extension"
 template = "native-v1"
 bootstrap_replicates = 10000
 split_file = "splits/belebele_passage_split.json"
 
-# --- models of the main study (5-shot task only) ---
+# --- models of the main study (all tasks, see docs/extension_protocol.md §5) ---
 [[models]]
 key = "bilge-9b"
 hf_id = "BILGEM-AI/Bilge-9B-base"
