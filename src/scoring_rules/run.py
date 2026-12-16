@@ -10,8 +10,10 @@ interrupted run can be restarted with the same command.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import platform
+import random
 import subprocess
 import time
 import tomllib
@@ -37,22 +39,36 @@ def model_entry(cfg: dict, key: str) -> dict:
     raise SystemExit(f"model {key!r} is not in the config; choose from {[m['key'] for m in cfg['models']]}")
 
 
-def task_items(cfg: dict, task: dict, lang: str, root: Path) -> list[D.MCItem]:
-    items = D.LOADERS[task["dataset"]](lang)
+def task_items(cfg: dict, task: dict, lang: str, root: Path) -> tuple[list[D.MCItem], list[D.MCItem]]:
+    """(items to score, full item pool of the dataset in this language)."""
+    pool = D.LOADERS[task["dataset"]](lang)
     split = None
     if task.get("subset", "all") != "all":
         split = D.load_split(root / cfg["run"]["split_file"])
-    return D.select_subset(items, task.get("subset", "all"), split)
+    items = D.select_subset(pool, task.get("subset", "all"), split)
+    if task.get("sample_n"):
+        items = D.sample_items(items, task["sample_n"], seed=cfg["run"]["seed"])
+    return items, pool
+
+
+def shot_picker(pool: list[D.MCItem], k: int, seed: int):
+    """Deterministic k demonstrations per item from the pool, never the item itself."""
+    def pick(item: D.MCItem) -> list[D.MCItem]:
+        h = int(hashlib.sha1(f"{seed}:{item.item_id}".encode()).hexdigest()[:12], 16)
+        candidates = [p for p in pool if p.item_id != item.item_id]
+        return random.Random(h).sample(candidates, k)
+    return pick
 
 
 def score_items(scorer, items: list[D.MCItem], formulations: list[str], base: dict, chunk: int = 32,
-                token_budget: int = 6000, max_seqs: int = 64) -> list[dict]:
+                token_budget: int = 6000, max_seqs: int = 64, shots_for=None) -> list[dict]:
     """Score ``chunk`` items per call; their sequences are packed into token-budgeted batches."""
     rows: list[dict] = []
     t0 = time.time()
     for start in range(0, len(items), chunk):
         part = items[start : start + chunk]
-        requests = [(item, form, *requests_for(item, form)) for item in part for form in formulations]
+        requests = [(item, form, *requests_for(item, form, shots_for(item) if shots_for else None))
+                    for item in part for form in formulations]
         groups = [(context, conts) for _, _, context, conts, _ in requests]
         scored = scorer.score_many(groups, token_budget=token_budget, max_seqs=max_seqs)
         for (item, form, _, conts, texts), group in zip(requests, scored):
@@ -134,6 +150,7 @@ def main() -> None:
     ap.add_argument("--gpu-mem-gib", type=float, default=None,
                     help="GPU memory for weights; the remaining layers stay in CPU memory (offloading)")
     ap.add_argument("--cpu-mem-gib", type=float, default=26.0)
+    ap.add_argument("--only", nargs="*", default=None, help="run only these task names")
     args = ap.parse_args()
 
     root = args.config.resolve().parent.parent
@@ -158,19 +175,23 @@ def main() -> None:
     if entry.get("revision") and meta["revision_loaded"] and meta["revision_loaded"] != entry["revision"]:
         raise SystemExit(f"loaded revision {meta['revision_loaded']} differs from the pinned {entry['revision']}")
 
-    for task in cfg["tasks"]:
+    tasks = [t for t in cfg["tasks"] if not args.only or t.get("name", t["dataset"]) in args.only]
+    for task in tasks:
+        name = task.get("name", task["dataset"])
         for lang in task["langs"]:
-            path = out_dir / f"{entry['key']}__{task['dataset']}__{lang}.parquet"
+            path = out_dir / f"{entry['key']}__{name}__{lang}.parquet"
             if path.exists():
                 print(f"skip {path.name} (exists)")
                 continue
-            items = task_items(cfg, task, lang, root)
+            items, pool = task_items(cfg, task, lang, root)
             if args.limit:
                 items = items[: args.limit]
-            print(f"{entry['key']} {task['dataset']} {lang}: {len(items)} items", flush=True)
-            base = {"model": entry["key"], "dataset": task["dataset"], "lang": lang, "template": TEMPLATE_VERSION}
+            shots = task.get("shots", 0)
+            picker = shot_picker(pool, shots, cfg["run"]["seed"]) if shots else None
+            print(f"{entry['key']} {name} {lang}: {len(items)} items, {shots}-shot", flush=True)
+            base = {"model": entry["key"], "dataset": name, "lang": lang, "template": TEMPLATE_VERSION, "shots": shots}
             rows = score_items(scorer, items, task["formulations"], base,
-                               token_budget=args.token_budget, max_seqs=args.max_seqs)
+                               token_budget=args.token_budget, max_seqs=args.max_seqs, shots_for=picker)
             pd.DataFrame(rows).to_parquet(path, index=False)
             print(f"wrote {path}", flush=True)
 

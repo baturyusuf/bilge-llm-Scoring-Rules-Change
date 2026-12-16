@@ -178,18 +178,21 @@ class LogLikScorer:
         except TypeError:
             logits = self.model(input_ids=input_ids, attention_mask=attention, position_ids=positions,
                                 use_cache=False).logits
-        logits = logits[:, -tail:].float()
-        logprobs = torch.log_softmax(logits, dim=-1)
+        logits = logits[:, -tail:]
+        # Float32 log-softmax one row at a time: with a 256k vocabulary a whole-batch float copy
+        # would not fit next to an offloaded model on an 8 GB GPU. The values are the same.
         for g, c, ctx, cont, mismatch in batch:
             i = row_of[tuple((ctx + cont)[:-1])]
             pos = torch.arange(tail - len(cont), tail, device=logits.device)
             target = torch.tensor(cont, dtype=torch.long, device=logits.device)
-            values = logprobs[i, pos, target].double().cpu().tolist()
+            row = logits[i, pos].float()
+            values = torch.log_softmax(row, dim=-1)[torch.arange(len(cont), device=row.device), target]
+            values = values.double().cpu().tolist()
             results[g][c] = Scored(
                 sum_logprob=float(sum(values)),
                 token_logprobs=values,
                 n_tokens=len(cont),
-                is_greedy=bool((logits[i, pos].argmax(dim=-1) == target).all()),
+                is_greedy=bool((row.argmax(dim=-1) == target).all()),
                 context_tokens=len(ctx),
                 boundary_mismatch=mismatch,
             )

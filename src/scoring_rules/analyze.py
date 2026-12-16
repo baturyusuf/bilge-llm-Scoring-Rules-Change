@@ -44,8 +44,13 @@ def cluster_bootstrap(X: pd.DataFrame, clusters: pd.Series, replicates: int, see
     np.add.at(sums, codes, X.to_numpy(dtype=float))
     sizes = np.bincount(codes, minlength=k).astype(float)
     rng = np.random.default_rng(seed)
-    weights = rng.multinomial(k, np.full(k, 1.0 / k), size=replicates).astype(float)
-    return (weights @ sums) / (weights @ sizes)[:, None]
+    out = np.empty((replicates, X.shape[1]))
+    step = max(1, min(replicates, 2_000_000 // max(k, 1)))  # bounded memory for large item sets
+    for start in range(0, replicates, step):
+        n = min(step, replicates - start)
+        weights = rng.multinomial(k, np.full(k, 1.0 / k), size=n).astype(float)
+        out[start : start + n] = (weights @ sums) / (weights @ sizes)[:, None]
+    return out
 
 
 def describe(point: float, boot: np.ndarray, level: float = 0.95) -> dict:

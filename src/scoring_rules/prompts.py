@@ -53,11 +53,23 @@ def continuation(text: str) -> str:
     return " " + text.strip()
 
 
-def requests_for(item: MCItem, formulation: str) -> tuple[str, list[str], list[str]]:
-    """Return (context, continuations, option texts the rules normalise by)."""
+def solved_example(item: MCItem, formulation: str) -> str:
+    """A demonstration: the prompt followed by its correct answer."""
     if formulation == "cf":
-        return cloze_context(item), [continuation(o) for o in item.options], list(item.options)
+        return cloze_context(item) + continuation(item.options[item.gold])
+    if formulation == "mcf":
+        return mcf_context(item) + continuation(LETTERS[item.gold])
+    raise ValueError(f"unknown formulation: {formulation}")
+
+
+def requests_for(item: MCItem, formulation: str, shots: list[MCItem] | None = None) -> tuple[str, list[str], list[str]]:
+    """Return (context, continuations, option texts the rules normalise by).
+
+    ``shots`` are solved demonstrations placed before the item, separated by blank lines."""
+    prefix = "".join(solved_example(s, formulation) + "\n\n" for s in (shots or []))
+    if formulation == "cf":
+        return prefix + cloze_context(item), [continuation(o) for o in item.options], list(item.options)
     if formulation == "mcf":
         letters = [LETTERS[i] for i in range(len(item.options))]
-        return mcf_context(item), [continuation(x) for x in letters], letters
+        return prefix + mcf_context(item), [continuation(x) for x in letters], letters
     raise ValueError(f"unknown formulation: {formulation}")

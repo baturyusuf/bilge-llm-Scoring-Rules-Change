@@ -57,6 +57,38 @@ def test_committed_split_file_is_consistent():
     assert sum(payload["items_per_language"].values()) == 900
 
 
+def test_global_mmlu_parsing_and_sampling():
+    from scoring_rules.data import parse_global_mmlu, sample_items
+
+    recs = [{"sample_id": f"s/{i}", "question": "Q?", "option_a": "a", "option_b": "b", "option_c": "c",
+             "option_d": "d", "answer": "ABCD"[i % 4]} for i in range(20)]
+    tr, en = parse_global_mmlu(recs, "tr"), parse_global_mmlu(recs, "en")
+    assert [it.gold for it in tr[:4]] == [0, 1, 2, 3]
+    a, b = sample_items(tr, 7, seed=3), sample_items(en, 7, seed=3)
+    assert [it.item_id for it in a] == [it.item_id for it in b] and len(a) == 7
+
+
+def test_turkish_mmlu_drops_image_only_items():
+    from scoring_rules.data import parse_turkish_mmlu
+
+    recs = [{"subject": "Biology", "question": "Q1", "choices": ["A)", "B)", "C)", "D)", "E)"], "answer": 1},
+            {"subject": "Biology", "question": "Q2", "choices": ["bir", "iki", "üç", "dört", "beş"], "answer": 4}]
+    items = parse_turkish_mmlu(recs)
+    assert len(items) == 1 and items[0].item_id == "Biology-002" and items[0].gold == 4
+
+
+def test_fewshot_prompts_and_picker():
+    from scoring_rules.run import shot_picker
+
+    pool = parse_belebele([_belebele_record("https://x/a", q, 1 + q % 4) for q in range(1, 11)], "tr")
+    pick = shot_picker(pool, 3, seed=5)
+    shots = pick(pool[0])
+    assert len(shots) == 3 and pool[0] not in shots and pick(pool[0]) == shots
+    ctx, conts, _ = requests_for(pool[0], "cf", shots)
+    assert ctx.count("\nCevap:") == 4 and ctx.endswith("\nCevap:")
+    assert cloze_context(shots[0]) + " " + shots[0].options[shots[0].gold] in ctx
+
+
 def test_prompts():
     item = parse_belebele([_belebele_record("https://x/a", 1, 1)], "tr")[0]
     ctx = cloze_context(item)

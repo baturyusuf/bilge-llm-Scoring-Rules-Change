@@ -1,0 +1,64 @@
+# Smoke test of the main-study pipeline with tiny random models on CPU (numbers are meaningless).
+# Main (confirmatory) study. See docs/main_protocol.md for hypotheses, analysis and decision rules.
+# Models and datasets are pinned to exact Hub revisions.
+
+[run]
+name = "smoke_main"
+seed = 20261216
+dtype = "float32"
+output_dir = "results/smoke_main"
+template = "native-v1"
+bootstrap_replicates = 300
+split_file = "splits/belebele_passage_split.json"
+
+# Primary: all 14,042 Global-MMLU test items, paired Turkish/English.
+[[tasks]]
+name = "global_mmlu"
+dataset = "global_mmlu"
+langs = ["tr", "en"]
+formulations = ["cf", "mcf"]
+role = "primary"
+
+# Replication: the Belebele passages the pilot never touched (594 paired questions).
+[[tasks]]
+name = "belebele_heldout"
+dataset = "belebele"
+subset = "heldout"
+langs = ["tr", "en"]
+formulations = ["cf", "mcf"]
+role = "replication"
+
+# Replication: natively written Turkish questions (public TurkishMMLU test set).
+[[tasks]]
+name = "turkish_mmlu"
+dataset = "turkish_mmlu"
+langs = ["tr"]
+formulations = ["cf", "mcf"]
+role = "replication"
+
+# Exploratory harness check: 25-shot cloze on 300 ARC-Challenge-TR items (demonstrations drawn
+# from the other items of the same file, fixed per item).
+[[tasks]]
+name = "arc_c_25shot"
+dataset = "arc_c"
+langs = ["tr"]
+formulations = ["cf"]
+shots = 25
+sample_n = 300
+role = "harness_check"
+
+[official.arc_c_tr]
+"bilge-9b" = 54.35
+"gemma2-9b" = 57.00
+"qwen3-8b" = 52.90
+
+[[models]]
+key = "tiny-llama"
+hf_id = "hf-internal-testing/tiny-random-LlamaForCausalLM"
+revision = "9fb191250dd56d0ba7ec9785a025ed29c03d5998"
+
+[[models]]
+key = "tiny-gemma2"
+hf_id = "hf-internal-testing/tiny-random-Gemma2ForCausalLM"
+revision = "de7c11b6c25d26ddd1bf4324fcf479b61d18e440"
+attn_implementation = "eager"

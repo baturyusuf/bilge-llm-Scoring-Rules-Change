@@ -4,8 +4,9 @@ Likelihood-based multiple-choice evaluation of open-weight base language models 
 scoring rules (sum, per-token, per-character, per-byte, per-word, PMI, and letter-choice), in
 Turkish and English on parallel items.
 
-The study design, hypotheses and decision rules of the pilot are in
-[docs/pilot_protocol.md](docs/pilot_protocol.md); changes after pre-registration go to
+The pilot's design and decision rules are in [docs/pilot_protocol.md](docs/pilot_protocol.md); the
+pre-registered main study is in [docs/main_protocol.md](docs/main_protocol.md)
+(`configs/main.toml`, `python -m scoring_rules.analyze_main`). Changes after pre-registration go to
 [docs/deviations.md](docs/deviations.md).
 
 ## Layout
