@@ -89,6 +89,18 @@ def test_fewshot_prompts_and_picker():
     assert cloze_context(shots[0]) + " " + shots[0].options[shots[0].gold] in ctx
 
 
+def test_subject_shots_follow_mmlu_convention():
+    from scoring_rules.data import parse_global_mmlu
+    from scoring_rules.run import subject_shot_picker
+
+    rec = lambda sid, ans: {"sample_id": sid, "question": "Q", "option_a": "a", "option_b": "b",
+                            "option_c": "c", "option_d": "d", "answer": ans}
+    dev = parse_global_mmlu([rec(f"{s}/dev/{i}", "A") for s in ("anatomy", "virology") for i in (4, 0, 3, 1, 2)], "tr")
+    test = parse_global_mmlu([rec("virology/test/7", "B")], "tr")
+    shots = subject_shot_picker(dev, 5)(test[0])
+    assert [s.item_id for s in shots] == [f"virology/dev/{i}" for i in range(5)]
+
+
 def test_prompts():
     item = parse_belebele([_belebele_record("https://x/a", 1, 1)], "tr")[0]
     ctx = cloze_context(item)

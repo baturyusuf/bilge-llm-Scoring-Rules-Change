@@ -51,6 +51,22 @@ def task_items(cfg: dict, task: dict, lang: str, root: Path) -> tuple[list[D.MCI
     return items, pool
 
 
+def subject_shot_picker(pool: list[D.MCItem], k: int):
+    """MMLU convention: the first k dev items of the item's own subject (ids look like 'subject/split/n')."""
+    by_subject: dict[str, list[D.MCItem]] = {}
+    for p in pool:
+        by_subject.setdefault(p.item_id.split("/")[0], []).append(p)
+    for items in by_subject.values():
+        items.sort(key=lambda it: int(it.item_id.rsplit("/", 1)[1]))
+
+    def pick(item: D.MCItem) -> list[D.MCItem]:
+        shots = by_subject.get(item.item_id.split("/")[0], [])[:k]
+        if len(shots) < k:
+            raise ValueError(f"fewer than {k} dev items for {item.item_id}")
+        return shots
+    return pick
+
+
 def shot_picker(pool: list[D.MCItem], k: int, seed: int):
     """Deterministic k demonstrations per item from the pool, never the item itself."""
     def pick(item: D.MCItem) -> list[D.MCItem]:
@@ -187,7 +203,11 @@ def main() -> None:
             if args.limit:
                 items = items[: args.limit]
             shots = task.get("shots", 0)
-            picker = shot_picker(pool, shots, cfg["run"]["seed"]) if shots else None
+            picker = None
+            if shots and task.get("shot_pool") == "dev_same_subject":
+                picker = subject_shot_picker(D.load_global_mmlu(lang, split="dev"), shots)
+            elif shots:
+                picker = shot_picker(pool, shots, cfg["run"]["seed"])
             print(f"{entry['key']} {name} {lang}: {len(items)} items, {shots}-shot", flush=True)
             base = {"model": entry["key"], "dataset": name, "lang": lang, "template": TEMPLATE_VERSION, "shots": shots}
             rows = score_items(scorer, items, task["formulations"], base,

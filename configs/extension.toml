@@ -1,0 +1,106 @@
+# Extension of the main study (docs/extension_protocol.md): six more base models on the main
+# tasks, and a 5-shot Global-MMLU robustness check for all nine models.
+
+[run]
+name = "extension"
+seed = 20261216
+dtype = "bfloat16"
+output_dir = "results/extension"
+template = "native-v1"
+bootstrap_replicates = 10000
+split_file = "splits/belebele_passage_split.json"
+
+# --- models of the main study (5-shot task only) ---
+[[models]]
+key = "bilge-9b"
+hf_id = "BILGEM-AI/Bilge-9B-base"
+revision = "80a1afcddd45b33cebad7924d3233316d33dde88"
+
+[[models]]
+key = "gemma2-9b"
+hf_id = "google/gemma-2-9b"
+revision = "33c193028431c2fde6c6e51f29e6f17b60cbfac6"
+attn_implementation = "eager"
+
+[[models]]
+key = "qwen3-8b"
+hf_id = "Qwen/Qwen3-8B-Base"
+revision = "49e3418fbbbca6ecbdf9608b4d22e5a407081db4"
+
+# --- added models (all tasks) ---
+[[models]]
+key = "llama3.1-8b"
+hf_id = "meta-llama/Llama-3.1-8B"
+revision = "d04e592bb4f6aa9cfee91e2e20afa771667e1d4b"
+
+[[models]]
+key = "turkish-llama-8b"
+hf_id = "ytu-ce-cosmos/Turkish-Llama-8b-v0.1"
+revision = "8493b0c54fb98b35726dc9d500825d696c8cde4d"
+
+[[models]]
+key = "mistral-7b"
+hf_id = "mistralai/Mistral-7B-v0.3"
+revision = "caa1feb0e54d415e2df31207e5f4e273e33509b1"
+
+[[models]]
+key = "olmo3-7b"
+hf_id = "allenai/Olmo-3-1025-7B"
+revision = "a81bae42db3975be1671e27b9c9a56da1a9f980f"
+
+[[models]]
+key = "eurollm-9b"
+hf_id = "utter-project/EuroLLM-9B"
+revision = "86235dc27d03d13efe2dede31fcfdd54e0c77000"
+
+[[models]]
+key = "qwen3.5-9b"
+hf_id = "Qwen/Qwen3.5-9B-Base"
+revision = "68c46c4b3498877f3ef123c856ecfde50c39f404"
+
+[[tasks]]
+name = "global_mmlu"
+dataset = "global_mmlu"
+langs = ["tr", "en"]
+formulations = ["cf", "mcf"]
+role = "primary"
+
+[[tasks]]
+name = "belebele_heldout"
+dataset = "belebele"
+subset = "heldout"
+langs = ["tr", "en"]
+formulations = ["cf", "mcf"]
+role = "replication"
+
+[[tasks]]
+name = "turkish_mmlu"
+dataset = "turkish_mmlu"
+langs = ["tr"]
+formulations = ["cf", "mcf"]
+role = "replication"
+
+[[tasks]]
+name = "arc_c_25shot"
+dataset = "arc_c"
+langs = ["tr"]
+formulations = ["cf"]
+shots = 25
+sample_n = 300
+role = "harness_check"
+
+# 5-shot robustness: 2,000 paired items, the five dev items of the same subject as demonstrations.
+[[tasks]]
+name = "global_mmlu_5shot"
+dataset = "global_mmlu"
+langs = ["tr", "en"]
+formulations = ["cf", "mcf"]
+shots = 5
+shot_pool = "dev_same_subject"
+sample_n = 2000
+role = "robustness"
+
+[official.arc_c_tr]
+"bilge-9b" = 54.35
+"gemma2-9b" = 57.00
+"qwen3-8b" = 52.90
